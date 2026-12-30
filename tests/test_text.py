@@ -87,3 +87,33 @@ def test_replacement_is_inserted_literally():
 ])
 def test_dictionary(raw, expected):
     assert run(raw, dictionary=["Vercel", "commit", "Удочка", "Claude Code", "Figma", "README"]).text == expected
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("Zergid, сделай лендинг", "Zerg it, сделай лендинг"),
+    ("Мега кук, мега сворм", "MegaCook, Mega Swarm"),
+    ("Claude код упал.", "Claude Code упал. "),
+    ("Зерг ит!", "Zerg it! "),
+])
+def test_known_misspellings(raw, expected):
+    assert run(raw).text == expected
+
+
+def test_user_word_beats_a_known_fix():
+    assert run("открой Zirkal", dictionary=["Zirkal"]).text == "открой Zirkal"
+
+
+def test_polish_sees_only_prose():
+    seen = []
+
+    def polish(text):
+        seen.append(text)
+        return text.upper()
+
+    cfg = Config(replacements={"МОЯ ПОЧТА": "me@example.com"})
+    result = process("Первое. Новая строка. моя почта тут, нажми энтер", cfg, polish)
+    assert seen == ["Первое.", "моя почта тут"]
+    assert result.text == "ПЕРВОЕ.\nme@example.com ТУТ" and result.press_enter
+    seen.clear()
+    process("Эээ.", cfg, polish)
+    assert seen == []

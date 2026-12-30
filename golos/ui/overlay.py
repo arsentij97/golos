@@ -5,18 +5,20 @@ through it except in the hands-free state, where it has buttons.
 """
 from __future__ import annotations
 
-import ctypes
 import math
 import time
 from collections import deque
-from ctypes import wintypes
 
 from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QGuiApplication, QPainter, QPainterPath, QPen, QScreen
+from PySide6.QtGui import QColor, QCursor, QFont, QFontMetricsF, QGuiApplication, QPainter, QPainterPath, QPen, QScreen
 from PySide6.QtWidgets import QWidget
+
+from . import native, progress
 
 STATES = ("hidden", "loading", "recording", "locked", "processing", "done", "error")
 DONE_SECONDS, ERROR_SECONDS = 0.7, 4.0
+LOADING_SECONDS = 6.0  # loading may take minutes: say so, then get out of the way
+STALE_PROGRESS = 10.0  # a download that has been silent this long is over or stuck
 FADE_IN, FADE_OUT = 0.10, 0.22
 
 WIDTH, HEIGHT = 460, 60
@@ -32,44 +34,8 @@ BUTTON = 28.0
 BACKGROUND, HAIRLINE = QColor(20, 24, 25, 246), QColor(255, 255, 255, 46)
 TEXT, CORAL, AMBER, TEAL = QColor("#EDF1F1"), QColor("#FF6F5E"), QColor("#FFB964"), QColor("#5FD0C1")
 
-_GWL_EXSTYLE = -20
-_WS_EX_TOPMOST, _WS_EX_TRANSPARENT, _WS_EX_TOOLWINDOW = 0x8, 0x20, 0x80
-_WS_EX_APPWINDOW, _WS_EX_LAYERED, _WS_EX_NOACTIVATE = 0x40000, 0x80000, 0x08000000
-_HWND_TOPMOST = -1
-_SWP_NOSIZE, _SWP_NOMOVE, _SWP_NOACTIVATE = 0x1, 0x2, 0x10
-
-
-class _MONITORINFO(ctypes.Structure):
-    _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
-                ("dwFlags", wintypes.DWORD)]
-
-
-_user32 = ctypes.WinDLL("user32")  # a private handle: argtypes set here do not leak into other modules
-_user32.GetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int]
-_user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
-_user32.SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
-_user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
-_user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                                 ctypes.c_int, wintypes.UINT]
-_user32.GetForegroundWindow.restype = wintypes.HWND
-_user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
-_user32.MonitorFromWindow.restype = wintypes.HMONITOR
-_user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)]
-
-
-def _active_monitor_origin() -> tuple[int, int] | None:
-    """Top-left corner, in physical pixels, of the monitor with the active window."""
-    window = _user32.GetForegroundWindow()
-    if not window:
-        return None
-    info = _MONITORINFO(cbSize=ctypes.sizeof(_MONITORINFO))
-    if not _user32.GetMonitorInfoW(_user32.MonitorFromWindow(window, 2), ctypes.byref(info)):
-        return None
-    return info.rcMonitor.left, info.rcMonitor.top
-
 
 def _find_screen(origin: tuple[int, int] | None, screens: list[QScreen], primary: QScreen) -> QScreen:
-    # Qt scales a screen's size but keeps its physical top-left corner, so corners match at any DPI.
     for screen in screens:
         if (screen.geometry().x(), screen.geometry().y()) == origin:
             return screen
@@ -104,16 +70,20 @@ class Overlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
+        self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setMouseTracking(True)
         self.setWindowTitle("Golos")
         self.setFixedSize(WIDTH, HEIGHT)
-        font = QFont("Segoe UI")
+        font = QFont(native.FONT) if native.FONT else QFont()
         font.setPixelSize(14)
         self.setFont(font)
 
         self._state = "hidden"
+        self._message = ""
         self._lines: list[str] = []
+        self._progress = (0.0, 0.0)
+        self._progress_at = float("-inf")
+        self._user_app = None
         self._clock = time.perf_counter
         self._last_frame = self._since = 0.0
         self._pill_width = 0.0
@@ -152,18 +122,21 @@ class Overlay(QWidget):
         if state != "locked":
             self._hover = self._pressed = ""
             self.unsetCursor()
-        text = message or {"loading": "Загружаю модель…", "error": "Не получилось. Попробуйте ещё раз"}.get(state, "")
-        self._lines = _wrap(text, QFontMetricsF(self.font()), MAX_TEXT)
+        self._message = message
+        self._update_text()
 
         if before == "hidden" or state == "recording":
             self._place()
+            self._user_app = native.active_app()
         if before == "hidden":
             self._pill_width = self._target_width() * 0.8
         if not self.isVisible():
             self.show()
-        self._apply_window_styles()
-        if state in ("done", "error"):
-            self._hold.start(int((DONE_SECONDS if state == "done" else ERROR_SECONDS) * 1000))
+        native.pin_overlay(self, clickable=state == "locked")
+        seconds = {"done": DONE_SECONDS, "error": ERROR_SECONDS, "loading": LOADING_SECONDS,
+                   "processing": LOADING_SECONDS if self._downloading() else 0}.get(state, 0)
+        if seconds:
+            self._hold.start(int(seconds * 1000))
         self._last_frame = now
         self._frames.start()
         self.update()
@@ -172,25 +145,32 @@ class Overlay(QWidget):
         self._level = min(1.0, max(0.0, level))
         self._level_at = self._clock()
 
+    def set_progress(self, done: float, total: float) -> None:
+        """Bytes of a model download. Never brings a hidden pill back."""
+        self._progress, self._progress_at = (done, total), self._clock()
+        if self._state in ("loading", "processing"):
+            self._update_text()
+            if self._downloading() and not self._hold.isActive() and not self._leaving:
+                self._hold.start(int(LOADING_SECONDS * 1000))
+
+    def _downloading(self) -> bool:
+        done, total = self._progress
+        return self._clock() - self._progress_at < STALE_PROGRESS and (done < total or total <= 0)
+
+    def _update_text(self) -> None:
+        text = self._message
+        if not text and self._state in ("loading", "processing") and self._downloading():
+            text = f"Скачиваю модель · {progress.describe(*self._progress)}"
+        elif not text:
+            text = {"loading": "Загружаю модель…", "error": "Не получилось. Попробуйте ещё раз"}.get(self._state, "")
+        self._lines = _wrap(text, QFontMetricsF(self.font()), MAX_TEXT)
+
     # ---- window ----------------------------------------------------------------------------------
 
     def _place(self) -> None:
-        screen = _find_screen(_active_monitor_origin(), QGuiApplication.screens(), QGuiApplication.primaryScreen())
+        screen = _find_screen(native.active_screen_corner(), QGuiApplication.screens(), QGuiApplication.primaryScreen())
         self.setScreen(screen)
         self.setGeometry(_place_on(screen.availableGeometry()))
-
-    def _apply_window_styles(self) -> None:
-        if QGuiApplication.platformName() != "windows":
-            return
-        hwnd = int(self.winId())
-        old = _user32.GetWindowLongPtrW(hwnd, _GWL_EXSTYLE)
-        new = (old | _WS_EX_LAYERED | _WS_EX_TOOLWINDOW | _WS_EX_NOACTIVATE) & ~(_WS_EX_APPWINDOW | _WS_EX_TRANSPARENT)
-        if self._state != "locked":
-            new |= _WS_EX_TRANSPARENT
-        if new != old:
-            _user32.SetWindowLongPtrW(hwnd, _GWL_EXSTYLE, new)
-        # Other always-on-top windows may have covered the pill since last time.
-        _user32.SetWindowPos(hwnd, _HWND_TOPMOST, 0, 0, 0, 0, _SWP_NOMOVE | _SWP_NOSIZE | _SWP_NOACTIVATE)
 
     # ---- animation -------------------------------------------------------------------------------
 
@@ -221,6 +201,8 @@ class Overlay(QWidget):
             speed = 0.025 if level > self._smooth else 0.11  # jump up with the voice, sink slowly
             self._smooth += (level - self._smooth) * (1 - math.exp(-dt / speed))
             self._trail.append((now, self._smooth))
+            if self._state == "locked":
+                self._follow_pointer()
         elif self._state in ("done", "error") and not self._leaving:
             settled = self._opacity == 1.0 and self._pill_width == target and now - self._since > 0.3
             if settled:
@@ -243,7 +225,7 @@ class Overlay(QWidget):
             return BARS_WIDTH + 44
         if self._state == "locked":
             return BARS_WIDTH + 2 * (BUTTON + 6 + 14)
-        if self._state == "processing":
+        if self._state == "processing" and not self._lines:
             return 84.0
         if self._state == "done":
             return 56.0
@@ -281,7 +263,7 @@ class Overlay(QWidget):
         if self._state in ("recording", "locked"):
             self._paint_bars(q, center)
             self._paint_buttons(q)
-        elif self._state == "processing":
+        elif self._state == "processing" and not self._lines:
             self._paint_dots(q, center, age)
         elif self._state == "done":
             self._paint_check(q, center, age)
@@ -339,7 +321,7 @@ class Overlay(QWidget):
 
     def _paint_text(self, q: QPainter, pill: QRectF, age: float) -> None:
         mark = QPointF(pill.left() + 16 + 9, pill.center().y())
-        if self._state == "loading":
+        if self._state != "error":
             q.setBrush(Qt.BrushStyle.NoBrush)
             ring = QRectF(mark.x() - 7, mark.y() - 7, 14, 14)
             q.setPen(QPen(QColor(255, 255, 255, 50), 2.2))
@@ -367,12 +349,14 @@ class Overlay(QWidget):
     def _button_at(self, pos: QPointF) -> str:
         return next((name for name, rect in self._buttons().items() if rect.contains(pos)), "")
 
-    def mouseMoveEvent(self, event) -> None:
-        self._hover = self._button_at(event.position())
-        self.setCursor(Qt.CursorShape.PointingHandCursor if self._hover else Qt.CursorShape.ArrowCursor)
-
-    def leaveEvent(self, event) -> None:
-        self._hover = ""
+    def _follow_pointer(self) -> None:
+        # Polled, because an inactive app does not always get mouse moves.
+        pos = QPointF(self.mapFromGlobal(QCursor.pos()))
+        hover = self._button_at(pos)
+        if hover != self._hover:
+            self._hover = hover
+            self.setCursor(Qt.CursorShape.PointingHandCursor if hover else Qt.CursorShape.ArrowCursor)
+        native.set_click_through(self, not self._pill().contains(pos))
 
     def mousePressEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -381,4 +365,5 @@ class Overlay(QWidget):
     def mouseReleaseEvent(self, event) -> None:
         pressed, self._pressed = self._pressed, ""
         if event.button() == Qt.MouseButton.LeftButton and pressed and pressed == self._button_at(event.position()):
+            native.give_focus_back(self._user_app)
             (self.cancel_clicked if pressed == "cancel" else self.stop_clicked).emit()

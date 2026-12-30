@@ -5,7 +5,7 @@ from PySide6.QtCore import Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
-from . import theme
+from . import native, theme
 
 
 class Tray(QSystemTrayIcon):
@@ -15,7 +15,7 @@ class Tray(QSystemTrayIcon):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._icons = {mode: theme.icon(mode) for mode in ("ready", "recording", "paused")}
+        self._icons = {mode: theme.tray_icon(mode) for mode in ("ready", "recording", "paused")}
         self._recording = False
 
         self._menu = QMenu()
@@ -29,10 +29,10 @@ class Tray(QSystemTrayIcon):
         self._menu.addAction("Выход").triggered.connect(self.quit_requested)
         self._paused = False
         self.setContextMenu(self._menu)
-        self.activated.connect(self._on_activated)
-
-        self._restyle()
-        QGuiApplication.styleHints().colorSchemeChanged.connect(self._restyle)
+        if not native.MAC:  # there a click opens the menu, and the system draws it
+            self.activated.connect(self._on_activated)
+            self._restyle()
+            QGuiApplication.styleHints().colorSchemeChanged.connect(self._restyle)
         self.set_status("Запускаюсь…")
         self._update_icon()
 

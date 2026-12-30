@@ -1,6 +1,11 @@
+import sys
+
 import pytest
 
-from golos.hotkey import KEY_NAMES, _VKS, HotkeyListener
+if sys.platform != "win32":
+    pytest.skip("Windows only", allow_module_level=True)
+
+from golos.hotkey_win import KEY_NAMES, _VKS, HotkeyListener
 
 LCTRL, RCTRL, LSHIFT, LWIN, RALT = 0xA2, 0xA3, 0xA0, 0x5B, 0xA5
 ESC, LEFT, F9, CAPS, V = 0x1B, 0x25, 0x78, 0x14, 0x56

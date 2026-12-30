@@ -1,6 +1,8 @@
 import os
+import subprocess
 import sys
 import types
+from pathlib import Path
 
 if not os.environ.get("GOLOS_REAL_WINDOWS"):
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")  # no windows on the user's screen, own clipboard
@@ -8,11 +10,11 @@ if not os.environ.get("GOLOS_REAL_WINDOWS"):
 import pytest
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLineEdit, QPushButton, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QPlainTextEdit, QPushButton, QSystemTrayIcon
 
 from golos.config import Config
 from golos.history import History
-from golos.ui import autostart, overlay, widgets
+from golos.ui import autostart, autostart_win, native, overlay, widgets
 from golos.ui.overlay import Overlay
 from golos.ui.tray import Tray
 
@@ -42,7 +44,9 @@ class FakeRegistry:
 @pytest.fixture(autouse=True)
 def registry(monkeypatch):
     fake = FakeRegistry()
-    monkeypatch.setattr(autostart, "_registry", fake)
+    monkeypatch.setattr(autostart_win, "_registry", fake)
+    for name in ("autostart_enabled", "set_autostart"):  # on a Mac too: tests must not change its real login items
+        monkeypatch.setattr(autostart, name, getattr(autostart_win, name))
     return fake
 
 
@@ -50,22 +54,22 @@ def test_autostart_on_and_off(registry):
     assert not autostart.autostart_enabled()
     autostart.set_autostart(True)
     assert autostart.autostart_enabled()
-    value = registry.values[autostart._RUN, "Golos"]
-    assert value.startswith('"') and value.endswith('\\Scripts\\pythonw.exe" -m golos')
+    value = registry.values[autostart_win._RUN, "Golos"]
+    assert value.startswith('"') and value.replace("/", "\\").endswith('\\Scripts\\pythonw.exe" -m golos')
     autostart.set_autostart(False)
     assert not autostart.autostart_enabled() and not registry.values
 
 
 def test_autostart_respects_task_manager_switch(registry):
     autostart.set_autostart(True)
-    registry.values[autostart._APPROVED, "Golos"] = b"\x03" + bytes(11)
+    registry.values[autostart_win._APPROVED, "Golos"] = b"\x03" + bytes(11)
     assert not autostart.autostart_enabled()
     autostart.set_autostart(True)
     assert autostart.autostart_enabled()
 
 
 def test_autostart_of_another_copy_does_not_count(registry):
-    registry.values[autostart._RUN, "Golos"] = r'"C:\old\pythonw.exe" -m golos'
+    registry.values[autostart_win._RUN, "Golos"] = r'"C:\old\pythonw.exe" -m golos'
     assert not autostart.autostart_enabled()
 
 
@@ -181,21 +185,50 @@ def test_screen_choice_and_position():
 @pytest.mark.skipif(not os.environ.get("GOLOS_REAL_WINDOWS"), reason="shows a real window; set GOLOS_REAL_WINDOWS=1")
 def test_real_window_styles(app):
     o = Overlay()
-    before = overlay._user32.GetForegroundWindow()
+    before = native.user32.GetForegroundWindow()
     try:
         for state in ("loading", "recording", "locked", "processing", "done", "error", "locked", "recording"):
             o.set_state(state)
             QTest.qWait(30)
-            style = overlay._user32.GetWindowLongPtrW(int(o.winId()), overlay._GWL_EXSTYLE)
-            for bit in (overlay._WS_EX_NOACTIVATE, overlay._WS_EX_TOOLWINDOW, overlay._WS_EX_TOPMOST,
-                        overlay._WS_EX_LAYERED):
+            style = native.user32.GetWindowLongPtrW(int(o.winId()), native.GWL_EXSTYLE)
+            for bit in (native.WS_EX_NOACTIVATE, native.WS_EX_TOOLWINDOW, native.WS_EX_TOPMOST,
+                        native.WS_EX_LAYERED):
                 assert style & bit
-            assert not style & overlay._WS_EX_APPWINDOW
-            assert bool(style & overlay._WS_EX_TRANSPARENT) == (state != "locked")
-            assert overlay._user32.GetForegroundWindow() != int(o.winId())
+            assert not style & native.WS_EX_APPWINDOW
+            assert bool(style & native.WS_EX_TRANSPARENT) == (state != "locked")
+            assert native.user32.GetForegroundWindow() != int(o.winId())
     finally:
         o.set_state("hidden")
     assert before != int(o.winId())
+
+
+def test_download_progress_never_stays_on_screen(pill):
+    pill.set_progress(1, 2)
+    assert not pill.isVisible() and idle(pill)
+    pill.set_state("loading")
+    assert pill._hold.interval() == overlay.LOADING_SECONDS * 1000
+    pill.set_progress(420e6, 1.6e9)
+    assert " ".join(pill._lines) == "Скачиваю модель · 26% · 420 МБ из 1,6 ГБ"
+    pill._leave()
+    run(pill, 0.4)
+    pill.set_progress(430e6, 1.6e9)
+    assert not pill.isVisible() and idle(pill)
+    pill.set_state("processing")  # dictated while the model is still coming: say why it takes long, then step aside
+    assert pill._lines and pill._hold.isActive()
+    pill.set_progress(1.6e9, 1.6e9)
+    assert not pill._lines
+    pill.now += 60
+    pill.set_state("processing")
+    assert not pill._lines and not pill._hold.isActive()
+
+
+def test_progress_wording():
+    from golos.ui.progress import describe
+
+    assert describe(0, 5e8) == "0% · 0 МБ из 500 МБ"
+    assert describe(1.5999e9, 1.6e9).startswith("99%")
+    assert describe(1.6e9, 1.6e9).startswith("100%")
+    assert describe(12e6, 0) == "12 МБ"
 
 
 # ---- hotkey picker -----------------------------------------------------------------------------------
@@ -205,13 +238,13 @@ LCTRL, RCTRL, LWIN, RALT, F8, ESC, LSHIFT = 0xA2, 0xA3, 0x5B, 0xA5, 0x77, 0x1B, 
 
 @pytest.fixture
 def picker(app, monkeypatch):
-    names = {k: k.upper() for k in widgets._KEYS.values()}
+    names = {k: k.upper() for k in native.KEYS.values()}
     monkeypatch.setitem(sys.modules, "golos.hotkey", types.SimpleNamespace(KEY_NAMES=names))
     p = widgets.HotkeyPicker()
     p.set_keys(["ctrl", "win"])
     monkeypatch.setattr(p, "isActiveWindow", lambda: True)
     p.held = set()
-    monkeypatch.setattr(widgets, "_held_keys", lambda: set(p.held))
+    monkeypatch.setattr(p._watcher, "held", lambda: set(p.held))
     yield p
     p.stop_capture()
 
@@ -243,6 +276,16 @@ def test_capture_ignores_keys_held_before_it_started(picker):
     assert picker.keys() == ["ctrl", "win", "f8"]
 
 
+def test_picker_accepts_other_names_for_the_same_keys(app, monkeypatch):
+    monkeypatch.setitem(sys.modules, "golos.hotkey", types.SimpleNamespace(KEY_NAMES={"ctrl": "⌃", "win": "⌘ Command"}))
+    monkeypatch.setattr(native, "KEYS", {55: "cmd", 59: "ctrl", 63: "fn"})
+    monkeypatch.setattr(native, "PRESETS", [["ctrl", "cmd"], ["fn"]])
+    monkeypatch.setattr(native, "ALIASES", {"cmd": "win"})
+    p = widgets.HotkeyPicker()
+    assert p._ids == {55: "win", 59: "ctrl"}
+    assert [p.combo.itemData(i) for i in range(p.combo.count())] == [["ctrl", "win"]]
+
+
 def test_capture_stops_when_the_window_loses_focus(picker, monkeypatch):
     seen = []
     picker.capturing.connect(seen.append)
@@ -255,7 +298,7 @@ def test_capture_stops_when_the_window_loses_focus(picker, monkeypatch):
 
 def test_all_offered_keys_are_known_to_the_listener():
     hotkey = pytest.importorskip("golos.hotkey")
-    assert set(widgets._KEYS.values()) | {k for keys in widgets._PRESETS for k in keys} <= set(hotkey.KEY_NAMES)
+    assert set(native.KEYS.values()) | {k for keys in native.PRESETS for k in keys} <= set(hotkey.KEY_NAMES)
 
 
 # ---- settings ----------------------------------------------------------------------------------------
@@ -283,7 +326,7 @@ def make_window(app, monkeypatch):
         w.close()
 
 
-FULL = dict(hotkey=["ctrl", "f8"], double_tap=False, language="ru", engine="big", microphone="Mic B",
+FULL = dict(hotkey=["ctrl", "f8"], double_tap=False, polish=False, language="ru", engine="big", microphone="Mic B",
             remove_fillers=False, voice_commands=False, sounds=False, keep_history=False, dictionary=["Claude", "Удочка"],
             replacements={"подпись": "С уважением,\nИван", "пусто": ""})
 
@@ -305,7 +348,7 @@ def test_save_emits_all_edits(make_window):
     original = Config()
     w = make_window(original)
     w._hotkey.set_keys(FULL["hotkey"])
-    for switch in (w._double_tap, w._fillers, w._commands, w._sounds, w._keep_history):
+    for switch in (w._double_tap, w._polish, w._fillers, w._commands, w._sounds, w._keep_history):
         switch.setChecked(False)
     w._language.setCurrentIndex(1)
     w._engine.setCurrentIndex(1)
@@ -381,9 +424,12 @@ def test_cell_being_edited_is_saved(make_window):
     w._table.item(0, 0).setText("адрес")
     w._table.setCurrentCell(0, 1)
     w._table.editItem(w._table.item(0, 1))
-    w._table.findChildren(QLineEdit)[-1].setText("Moscow")
+    editor = w._table.findChildren(QPlainTextEdit)[-1]
+    QTest.keyClicks(editor, "Moscow")
+    QTest.keyClick(editor, Qt.Key.Key_Return)
+    QTest.keyClicks(editor, "Russia")
     w.save()
-    assert w.emitted[0].replacements == {"адрес": "Moscow"}
+    assert w.emitted[0].replacements == {"адрес": "Moscow\nRussia"}
 
 
 def test_microphone_list_failure_keeps_the_default(make_window, monkeypatch):
@@ -464,3 +510,69 @@ def test_tray(app):
     tray.activated.emit(QSystemTrayIcon.ActivationReason.Trigger)
     tray.activated.emit(QSystemTrayIcon.ActivationReason.Context)
     assert opened == [1]
+
+
+# ---- first run ---------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def welcome(app, make_window):
+    from golos.ui.welcome import WelcomeWindow
+
+    w = WelcomeWindow(Config())
+    yield w
+    w.close()
+
+
+def test_welcome_model_states(welcome):
+    welcome.set_progress(420e6, 1.6e9)
+    assert welcome._bar.value() == 262 and "26%" in welcome._model_hint.text() and not welcome._bar.isHidden()
+    welcome.set_progress(1.6e9, 1.6e9)
+    assert welcome._bar.maximum() == 0  # still starting up
+    retries = []
+    welcome.retry_requested.connect(lambda: retries.append(1))
+    welcome.set_error("Нет интернета")
+    assert welcome._model_hint.text() == "Нет интернета" and not welcome._retry.isHidden() and welcome._bar.isHidden()
+    welcome._retry.click()
+    assert retries == [1] and welcome._retry.isHidden()
+    welcome.set_ready()
+    assert welcome._bar.isHidden() and "Ctrl + Win" in welcome._try.placeholderText()
+    welcome.set_progress(1e8, 1e9)  # the second model
+    assert "пунктуации" in welcome._model_title.text()
+    welcome.set_progress(1e9, 1e9)
+    assert welcome._model_title.text() == "Модель готова" and welcome._bar.isHidden()
+    welcome._try.setPlainText("Привет")
+    assert not welcome._praise.isHidden()
+
+
+def test_welcome_permissions_on_mac(app, make_window, monkeypatch):
+    from golos.ui.welcome import WelcomeWindow
+
+    state, opened = {"microphone": True, "accessibility": False}, []
+    monkeypatch.setattr(native, "MAC", True)
+    restart = [False]
+    monkeypatch.setitem(sys.modules, "golos.permissions",
+                        types.SimpleNamespace(permissions=lambda: dict(state), open_permission=opened.append,
+                                              permission_help=lambda name: f"help: {name}",
+                                              restart_needed=lambda: restart[0], restart=lambda: True))
+    w = WelcomeWindow(Config())
+    assert w._how_to_allow.text() == "help: accessibility" and w._restart.isHidden()
+    allow, given = w._permission_rows["accessibility"]
+    assert not allow.isHidden() and given.isHidden() and w._permission_rows["microphone"][0].isHidden()
+    allow.click()
+    assert opened == ["accessibility"]
+    w.show()
+    assert w._check.isActive()
+    state["accessibility"] = True
+    restart[0] = True
+    w._refresh_permissions()
+    assert w._how_to_allow.isHidden() and not w._restart.isHidden()
+    assert allow.isHidden() and not given.isHidden()
+    w.close()
+    assert not w._check.isActive()
+
+
+def test_mac_code_with_a_fake_appkit():
+    result = subprocess.run([sys.executable, str(Path(__file__).with_name("fake_mac_ui.py"))], capture_output=True,
+                            text=True, encoding="utf-8", timeout=60)
+    assert result.returncode == 0, result.stderr

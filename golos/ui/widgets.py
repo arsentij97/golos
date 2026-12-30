@@ -1,20 +1,112 @@
 """Small painted controls used by the settings window."""
 from __future__ import annotations
 
-import ctypes
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QPainter, QPen, QTextCursor
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
+                               QSizePolicy, QStyledItemDelegate, QVBoxLayout, QWidget)
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import QCheckBox, QComboBox, QLabel, QPushButton, QSizePolicy, QVBoxLayout, QWidget
+from . import native, theme
 
-from . import theme
-
-_user32 = ctypes.WinDLL("user32")
-_user32.GetAsyncKeyState.restype = ctypes.c_short
+_K = Qt.Key
+_USEFUL = {_K.Key_Control, _K.Key_Meta, _K.Key_Alt, _K.Key_AltGr, _K.Key_Shift, _K.Key_Escape, _K.Key_CapsLock,
+           _K.Key_Pause, _K.Key_Insert, _K.Key_ScrollLock, *(_K(_K.Key_F1.value + i) for i in range(24))}
 
 
 def _colors(widget: QWidget) -> theme.Palette:
     return getattr(widget.window(), "colors", theme.LIGHT)
+
+
+def label(text: str, kind: str = "", wrap: bool = True) -> QLabel:
+    result = QLabel(text)
+    result.setObjectName(kind)
+    result.setWordWrap(wrap)
+    result.setTextFormat(Qt.TextFormat.PlainText)
+    return result
+
+
+def button(text: str, on_click, kind: str = "") -> QPushButton:
+    result = QPushButton(text)
+    result.setObjectName(kind)
+    result.setCursor(Qt.CursorShape.PointingHandCursor)
+    result.clicked.connect(lambda: on_click())
+    return result
+
+
+class Card(QFrame):
+    """A rounded box of rows divided by thin lines."""
+
+    def __init__(self):
+        super().__init__(objectName="card")
+        self.box = QVBoxLayout(self)
+        self.box.setContentsMargins(18, 6, 18, 6)
+        self.box.setSpacing(0)
+
+    def _separate(self) -> None:
+        if self.box.count():
+            self.box.addWidget(QFrame(objectName="sep"))
+
+    def row(self, title: str, hint: str, control: QWidget) -> None:
+        self._separate()
+        line = QHBoxLayout()
+        line.setContentsMargins(0, 12, 0, 12)
+        line.setSpacing(20)
+        text = QVBoxLayout()
+        text.setSpacing(3)
+        text.addStretch()
+        name = label(title)
+        name.setBuddy(control)
+        text.addWidget(name)
+        if hint:
+            text.addWidget(label(hint, "hint"))
+        text.addStretch()
+        if not control.accessibleName():
+            control.setAccessibleName(title)
+        line.addLayout(text, 1)
+        line.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.box.addLayout(line)
+
+    def block(self, title: str, hint: str, *content) -> None:
+        self.content(label(title), label(hint, "hint"), 6, *content)
+
+    def content(self, *items) -> None:
+        """Widgets and layouts one under another; a number adds that much space."""
+        self._separate()
+        inner = QVBoxLayout()
+        inner.setContentsMargins(0, 12, 0, 14)
+        inner.setSpacing(5)
+        for item in items:
+            if isinstance(item, int):
+                inner.addSpacing(item)
+            elif isinstance(item, QWidget):
+                inner.addWidget(item)
+            else:
+                inner.addLayout(item)
+        self.box.addLayout(inner)
+
+
+class MultilineDelegate(QStyledItemDelegate):
+    """Table cells that hold several lines: rows grow with the text, and Enter starts a new line."""
+
+    def sizeHint(self, option, index) -> QSize:
+        size = super().sizeHint(option, index)
+        return QSize(size.width(), min(118, max(34, size.height())))
+
+    def createEditor(self, parent, option, index) -> QWidget:
+        return QPlainTextEdit(parent, objectName="cell")
+
+    def setEditorData(self, editor, index) -> None:
+        editor.setPlainText(index.data(Qt.ItemDataRole.EditRole) or "")
+        editor.moveCursor(QTextCursor.MoveOperation.End)
+
+    def setModelData(self, editor, model, index) -> None:
+        model.setData(index, editor.toPlainText())
+
+    def updateEditorGeometry(self, editor, option, index) -> None:
+        rect = QRect(option.rect)
+        rect.setHeight(max(rect.height(), 96))
+        rect.moveBottom(min(rect.bottom(), max(editor.parentWidget().height() - 1, rect.height())))
+        editor.setGeometry(rect)
 
 
 class Switch(QCheckBox):
@@ -95,27 +187,11 @@ class _CaptureButton(QPushButton):
     def event(self, event) -> bool:
         if self.capturing and event.type() in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease,
                                                QEvent.Type.ShortcutOverride):
-            if event.type() == QEvent.Type.KeyPress and event.nativeVirtualKey() not in _QT_KEYS:
+            if event.type() == QEvent.Type.KeyPress and event.key() not in _USEFUL:
                 self.useless_key.emit()
             event.accept()
             return True
         return super().event(event)
-
-
-# Windows key code -> config id. Left and right are told apart where the config can.
-_KEYS = {0xA2: "ctrl", 0xA3: "rctrl", 0x5B: "win", 0x5C: "win", 0xA4: "alt", 0xA5: "ralt", 0xA0: "shift",
-         0xA1: "rshift", 0x14: "capslock", 0x13: "pause", 0x2D: "insert", 0x91: "scrolllock",
-         0x05: "mouse4", 0x06: "mouse5"}
-_KEYS.update({0x70 + i: f"f{i + 1}" for i in range(24)})
-_ESC, _LEFT_CTRL, _RIGHT_ALT = 0x1B, 0xA2, 0xA5
-_QT_KEYS = {*_KEYS, _ESC, 0x10, 0x11, 0x12}  # Qt reports Shift, Ctrl and Alt without a side
-# Alone, these take part in too many ordinary shortcuts and capital letters.
-_NOT_ALONE = ("ctrl", "win", "alt", "shift", "rshift")
-_PRESETS = [["ctrl", "win"], ["rctrl"], ["ralt"], ["f9"], ["capslock"], ["mouse4"]]
-
-
-def _held_keys() -> set[int]:
-    return {vk for vk in (*_KEYS, _ESC) if _user32.GetAsyncKeyState(vk) & 0x8000}
 
 
 class HotkeyPicker(QWidget):
@@ -131,7 +207,12 @@ class HotkeyPicker(QWidget):
         self._names = KEY_NAMES
         self.combo = Combo()
         self.combo.setAccessibleName("Клавиша для диктовки")
-        for keys in _PRESETS:
+        def known(key: str) -> str:
+            return key if key in KEY_NAMES else native.ALIASES.get(key, key)
+
+        self._ids = {code: known(key) for code, key in native.KEYS.items() if known(key) in KEY_NAMES}
+        self._not_alone = {known(key) for key in native.NOT_ALONE}
+        for keys in ([known(k) for k in preset] for preset in native.PRESETS):
             if all(k in KEY_NAMES for k in keys):
                 self.combo.addItem(self.label(keys), keys)
         self.combo.currentIndexChanged.connect(lambda _: self.changed.emit())
@@ -147,8 +228,8 @@ class HotkeyPicker(QWidget):
         self._problem.setFixedWidth(self.combo.width())
         self._problem.hide()
         box.addWidget(self._problem)
-        self.button.useless_key.connect(
-            lambda: self._explain("Эта клавиша не подойдёт. Можно Ctrl, Alt, Shift, Win, F1–F24, Caps Lock."))
+        self.button.useless_key.connect(self._useless)
+        self._watcher = native.KeyWatcher(self._useless)
 
         self._poll = QTimer(self, interval=15)
         self._poll.timeout.connect(self._check)
@@ -166,6 +247,9 @@ class HotkeyPicker(QWidget):
     def set_keys(self, keys: list[str]) -> None:
         self.combo.select(list(keys), self.label(keys))
 
+    def _useless(self) -> None:
+        self._explain(f"Эта клавиша не подойдёт. {native.KEYS_HELP}")
+
     def _explain(self, problem: str) -> None:
         self._problem.setText(problem)
         self._problem.setVisible(bool(problem))
@@ -175,7 +259,8 @@ class HotkeyPicker(QWidget):
             self.stop_capture()
             return
         self._explain("")
-        self._ignored, self._seen = _held_keys(), []  # e.g. the key that pressed this button
+        self._watcher.start()
+        self._ignored, self._seen = self._watcher.held(), []  # e.g. the key that pressed this button
         self.button.capturing = True
         self.button.setText("Нажмите клавиши… (Esc — отмена)")
         self.button.setFocus()
@@ -187,6 +272,7 @@ class HotkeyPicker(QWidget):
         if not self._poll.isActive():
             return
         self._poll.stop()
+        self._watcher.stop()
         self._timeout.stop()
         self.button.capturing = False
         self.button.setText("Нажать своё сочетание…")
@@ -196,24 +282,24 @@ class HotkeyPicker(QWidget):
         if not self.window().isActiveWindow():
             self.stop_capture()  # the user went to another app: stop watching the keyboard
             return
-        held = _held_keys()
+        held = {code for code in self._watcher.held() if code in self._ids or code == native.ESC}
         self._ignored &= held
         held -= self._ignored
-        if _ESC in held:
+        if native.ESC in held:
             self.stop_capture()
             return
         new = held - set(self._seen)
-        if {_LEFT_CTRL, _RIGHT_ALT} <= new:
-            self._ignored.add(_LEFT_CTRL)  # AltGr: Windows adds a left Ctrl nobody pressed
-            new.discard(_LEFT_CTRL)
-        for vk in sorted(new, key=list(_KEYS).index):
+        if native.ALTGR and new.issuperset(native.ALTGR):
+            self._ignored.add(native.ALTGR[0])
+            new.discard(native.ALTGR[0])
+        for vk in sorted(new, key=list(native.KEYS).index):
             self._seen.append(vk)
         if self._seen and not set(self._seen) <= held:  # the first key went up: the combination is complete
-            keys = list(dict.fromkeys(_KEYS[vk] for vk in self._seen))
+            keys = list(dict.fromkeys(self._ids[vk] for vk in self._seen))
             self.stop_capture()
-            if len(keys) == 1 and keys[0] in _NOT_ALONE:
+            if len(keys) == 1 and keys[0] in self._not_alone:
                 self._explain("Одной этой клавиши мало: она нужна в обычных сочетаниях. Добавьте ещё одну.")
             else:
                 self.set_keys(keys)
         elif self._seen:
-            self.button.setText(self.label(list(dict.fromkeys(_KEYS[vk] for vk in self._seen))) + "…")
+            self.button.setText(self.label(list(dict.fromkeys(self._ids[vk] for vk in self._seen))) + "…")

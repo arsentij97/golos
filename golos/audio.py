@@ -1,22 +1,26 @@
 """Microphone capture: whatever the device delivers in, float32 mono 16 kHz out.
 
-The microphone is opened on start() and closed on stop(), so Windows shows its "microphone in use"
+The microphone is opened on start() and closed on stop(), so the system shows its "microphone in use"
 indicator only while the user is dictating. With WASAPI, opening takes about 40 ms.
 """
 from __future__ import annotations
 
-import ctypes
 import logging
+import sys
 import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
-from ctypes import wintypes
 
 import av
 import numpy as np
 import sounddevice as sd
+
+if sys.platform == "darwin":
+    from . import audio_mac as system
+else:
+    from . import audio_win as system
 
 log = logging.getLogger(__name__)
 
@@ -30,32 +34,18 @@ TAIL_SECONDS = 0.12
 BUFFER_SECONDS = 0.1  # rides out moments when speech recognition is using every CPU core
 DRIVER_TIMEOUT = 5.0  # a driver that lost its device can hang
 
-# The others are only used when WASAPI is missing or refuses to open.
-_API_ORDER = ("Windows WASAPI", "MME", "Windows DirectSound")
-
 NO_MIC = "Микрофон не найден. Подключите микрофон и попробуйте ещё раз."
-OPEN_FAILED = (
-    "Не удалось включить микрофон. Проверьте, что он подключён, не занят другой программой и что доступ "
-    "разрешён: Параметры → Конфиденциальность и защита → Микрофон."
-)
-
 _open_streams = 0  # these two are only touched on the PortAudio thread
 _devices_seen: tuple | None = None
 
 
 # --- PortAudio thread ------------------------------------------------------------------------------
 
-_ole32 = ctypes.WinDLL("ole32")
-_ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
-_ole32.CoInitializeEx.restype = ctypes.c_long
-
-
 def _new_pa_thread() -> ThreadPoolExecutor:
-    return ThreadPoolExecutor(1, "golos-portaudio", initializer=_ole32.CoInitializeEx, initargs=(None, 0))
+    return ThreadPoolExecutor(1, "golos-portaudio", initializer=system.init_thread)
 
 
-# PortAudio calls are not thread-safe, and WASAPI refuses to start on a thread without COM
-# (such as the hotkey thread), so all of them run on this one.
+# PortAudio calls are not thread-safe, so all of them run on this one.
 _pa_thread = _new_pa_thread()
 
 
@@ -71,37 +61,10 @@ def _on_pa_thread(fn, *args):
 
 # --- devices ---------------------------------------------------------------------------------------
 
-_winmm = ctypes.WinDLL("winmm")
-_winmm.waveInGetNumDevs.argtypes = []
-_winmm.waveInGetNumDevs.restype = wintypes.UINT
-_winmm.waveInMessage.argtypes = [ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p]
-_winmm.waveInMessage.restype = wintypes.DWORD
-_WAVE_MAPPER = 0xFFFFFFFF
-_DRVM_MAPPER_PREFERRED_GET = 0x2015
-_DRV_QUERYFUNCTIONINSTANCEID = 0x0811
-_DRV_QUERYFUNCTIONINSTANCEIDSIZE = 0x0812
-
-
-def _device_fingerprint() -> tuple:
-    """Identifies the connected microphones and the Windows default one."""
-    ids = []
-    for i in range(_winmm.waveInGetNumDevs()):
-        size = wintypes.DWORD()
-        _winmm.waveInMessage(i, _DRV_QUERYFUNCTIONINSTANCEIDSIZE, ctypes.addressof(size), None)
-        buf = ctypes.create_unicode_buffer(size.value // 2 + 1)
-        _winmm.waveInMessage(i, _DRV_QUERYFUNCTIONINSTANCEID, ctypes.addressof(buf), size.value)
-        ids.append(buf.value)
-    default, flags = wintypes.DWORD(), wintypes.DWORD()
-    _winmm.waveInMessage(
-        _WAVE_MAPPER, _DRVM_MAPPER_PREFERRED_GET, ctypes.addressof(default), ctypes.addressof(flags)
-    )
-    return tuple(ids), default.value
-
-
 def _refresh_devices() -> None:
     """PortAudio lists devices once at startup; reload it when a microphone was plugged, unplugged or switched."""
     global _devices_seen
-    now = _device_fingerprint()
+    now = system.device_fingerprint()
     if now == _devices_seen or _open_streams:
         return
     sd._terminate()
@@ -115,9 +78,9 @@ def _inputs() -> list[tuple[int, dict, str]]:
     found = [
         (i, dev, apis[dev["hostapi"]])
         for i, dev in enumerate(sd.query_devices())
-        if dev["max_input_channels"] > 0 and apis[dev["hostapi"]] in _API_ORDER
+        if dev["max_input_channels"] > 0 and apis[dev["hostapi"]] in system.API_ORDER
     ]
-    return sorted(found, key=lambda item: _API_ORDER.index(item[2]))
+    return sorted(found, key=lambda item: system.API_ORDER.index(item[2]))
 
 
 def list_microphones() -> list[str]:
@@ -190,10 +153,11 @@ class Recorder:
     def start(self) -> None:
         with self._lock:
             self.cancel()
+            system.check_access()
             try:
                 self._stream = _on_pa_thread(self._open_first_working)
             except sd.PortAudioError as e:
-                raise RuntimeError(OPEN_FAILED) from e
+                raise RuntimeError(system.OPEN_FAILED) from e
 
     def _open_first_working(self):
         global _open_streams
@@ -213,6 +177,7 @@ class Recorder:
 
     def _open(self, index: int, dev: dict):
         rate = int(dev["default_samplerate"])
+        channels = min(dev["max_input_channels"], system.MAX_CHANNELS or dev["max_input_channels"])
         blocks: list[np.ndarray] = []
         energy, count = 0.0, 0
 
@@ -233,7 +198,7 @@ class Recorder:
                     log.exception("on_level failed")
 
         stream = sd.InputStream(
-            device=index, samplerate=rate, channels=dev["max_input_channels"], dtype="float32",
+            device=index, samplerate=rate, channels=channels, dtype="float32",
             latency=BUFFER_SECONDS, callback=callback,
         )
         self._rate, self._blocks = rate, blocks

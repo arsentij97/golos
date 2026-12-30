@@ -49,6 +49,8 @@ def fake(monkeypatch):
     monkeypatch.setattr(sd, "query_hostapis", lambda: APIS)
     monkeypatch.setattr(sd, "query_devices", lambda: DEVICES)
     monkeypatch.setattr(sd, "InputStream", FakeStream)
+    monkeypatch.setattr(audio.system, "API_ORDER", ("Windows WASAPI", "MME", "Windows DirectSound"))
+    monkeypatch.setattr(audio.system, "check_access", lambda: None)
     monkeypatch.setattr(audio, "_refresh_devices", lambda: None)
     monkeypatch.setattr(audio, "TAIL_SECONDS", 0)
     FakeStream.broken, FakeStream.opened = set(), []

@@ -11,8 +11,8 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QButtonGroup, QF
                                QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from ..config import Config
-from . import autostart, theme
-from .widgets import Combo, HotkeyPicker, Switch
+from . import autostart, native, theme
+from .widgets import Card, Combo, HotkeyPicker, MultilineDelegate, Switch, button, label
 
 SECTIONS = ("Основное", "Текст", "История")
 _MONTHS = ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября",
@@ -37,68 +37,6 @@ def when(moment: datetime, today: date) -> str:
     else:
         name = f"{day.day} {_MONTHS[day.month - 1]}" + (f" {day.year}" if day.year != today.year else "")
     return f"{name}, {moment:%H:%M}"
-
-
-def _label(text: str, kind: str = "", wrap: bool = True) -> QLabel:
-    label = QLabel(text)
-    label.setObjectName(kind)
-    label.setWordWrap(wrap)
-    label.setTextFormat(Qt.TextFormat.PlainText)
-    return label
-
-
-def _button(text: str, on_click, kind: str = "") -> QPushButton:
-    button = QPushButton(text)
-    button.setObjectName(kind)
-    button.setCursor(Qt.CursorShape.PointingHandCursor)
-    button.clicked.connect(lambda: on_click())
-    return button
-
-
-class _Card(QFrame):
-    """A rounded box of rows divided by thin lines."""
-
-    def __init__(self):
-        super().__init__(objectName="card")
-        self.box = QVBoxLayout(self)
-        self.box.setContentsMargins(18, 6, 18, 6)
-        self.box.setSpacing(0)
-
-    def _separate(self) -> None:
-        if self.box.count():
-            self.box.addWidget(QFrame(objectName="sep"))
-
-    def row(self, title: str, hint: str, control: QWidget) -> None:
-        self._separate()
-        line = QHBoxLayout()
-        line.setContentsMargins(0, 12, 0, 12)
-        line.setSpacing(20)
-        text = QVBoxLayout()
-        text.setSpacing(3)
-        text.addStretch()
-        name = _label(title)
-        name.setBuddy(control)
-        text.addWidget(name)
-        if hint:
-            text.addWidget(_label(hint, "hint"))
-        text.addStretch()
-        if not control.accessibleName():
-            control.setAccessibleName(title)
-        line.addLayout(text, 1)
-        line.addWidget(control, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.box.addLayout(line)
-
-    def block(self, title: str, hint: str, *content) -> None:
-        self._separate()
-        inner = QVBoxLayout()
-        inner.setContentsMargins(0, 12, 0, 14)
-        inner.setSpacing(3)
-        inner.addWidget(_label(title))
-        inner.addWidget(_label(hint, "hint"))
-        inner.addSpacing(8)
-        for item in content:
-            inner.addWidget(item) if isinstance(item, QWidget) else inner.addLayout(item)
-        self.box.addLayout(inner)
 
 
 class SettingsWindow(QWidget):
@@ -135,13 +73,13 @@ class SettingsWindow(QWidget):
         mark = QLabel()
         mark.setPixmap(theme.icon().pixmap(26, 26))
         brand.addWidget(mark)
-        brand.addWidget(_label("Golos", "brand"), 1)
+        brand.addWidget(label("Golos", "brand"), 1)
         menu.addLayout(brand)
         for i, (name, build) in enumerate(zip(SECTIONS, (self._build_general, self._build_text, self._build_history))):
-            button = _button(name, lambda i=i: self.open_section(i), "nav")
-            button.setCheckable(True)
-            self._nav.addButton(button, i)
-            menu.addWidget(button)
+            tab = button(name, lambda i=i: self.open_section(i), "nav")
+            tab.setCheckable(True)
+            self._nav.addButton(tab, i)
+            menu.addWidget(tab)
             self._pages.addWidget(build())
         menu.addStretch()
 
@@ -150,10 +88,10 @@ class SettingsWindow(QWidget):
         bottom = QHBoxLayout(footer)
         bottom.setContentsMargins(28, 12, 28, 12)
         bottom.setSpacing(10)
-        self._note = _label("", "hint")
-        self._save_button = _button("Сохранить", self.save, "primary")
+        self._note = label("", "hint")
+        self._save_button = button("Сохранить", self.save, "primary")
         bottom.addWidget(self._note, 1)
-        bottom.addWidget(_button("Закрыть", self.close))
+        bottom.addWidget(button("Закрыть", self.close))
         bottom.addWidget(self._save_button)
 
         right = QVBoxLayout()
@@ -168,6 +106,7 @@ class SettingsWindow(QWidget):
 
         QShortcut(QKeySequence.StandardKey.Save, self, self.save)
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.close)
+        QShortcut(QKeySequence.StandardKey.Close, self, self.close)
         QGuiApplication.styleHints().colorSchemeChanged.connect(self._follow_system)
         self._follow_system()
         self.open_section(0)
@@ -180,7 +119,7 @@ class SettingsWindow(QWidget):
         box = QVBoxLayout(page)
         box.setContentsMargins(28, 22, 28, 22)
         box.setSpacing(14)
-        box.addWidget(_label(title, "h1"))
+        box.addWidget(label(title, "h1"))
         area = QScrollArea()
         area.setWidgetResizable(True)
         area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -205,7 +144,7 @@ class SettingsWindow(QWidget):
         self._hotkey.changed.connect(self._edited)
         self._hotkey.capturing.connect(self.capturing_hotkey)
         self._double_tap = self._switch()
-        keys = _Card()
+        keys = Card()
         keys.row("Клавиша для диктовки", "Держите и говорите. Отпустите, и текст появится там, где стоит курсор.",
                  self._hotkey)
         keys.row("Диктовка без удержания", "Нажмите клавишу дважды, чтобы начать, и ещё раз, чтобы закончить.",
@@ -213,24 +152,26 @@ class SettingsWindow(QWidget):
         box.addWidget(keys)
 
         self._microphone, self._language, self._engine = self._combo(), self._combo(), self._combo()
-        speech = _Card()
+        speech = Card()
         speech.row("Микрофон", "", self._microphone)
         speech.row("Язык", "«Авто» подходит, если вы смешиваете русский и английский.", self._language)
         speech.row("Распознавание", "Всё работает на этом компьютере, запись никуда не отправляется.", self._engine)
         box.addWidget(speech)
 
         self._sounds, self._autostart = self._switch(), self._switch()
-        system = _Card()
+        system = Card()
         system.row("Звуки", "Тихий сигнал в начале и в конце записи.", self._sounds)
-        system.row("Запускать вместе с Windows", "", self._autostart)
+        system.row(native.LOGIN_TEXT, "", self._autostart)
         box.addWidget(system)
         box.addStretch(1)
         return area
 
     def _build_text(self) -> QWidget:
         area, box = self._page("Текст")
-        self._fillers, self._commands = self._switch(), self._switch()
-        rules = _Card()
+        self._polish, self._fillers, self._commands = self._switch(), self._switch(), self._switch()
+        rules = Card()
+        rules.row("Приводить текст в порядок",
+                  "Расставит знаки препинания, абзацы и списки. Ваши слова останутся как есть.", self._polish)
         rules.row("Убирать слова-паразиты", "Звуки вроде «э-э», «эм», «ммм» не попадут в текст.", self._fillers)
         rules.row("Голосовые команды", "\n".join(f"{say} — {does}" for say, does in _COMMANDS), self._commands)
         box.addWidget(rules)
@@ -241,8 +182,9 @@ class SettingsWindow(QWidget):
         self._dictionary.setTabChangesFocus(True)
         self._dictionary.setFixedHeight(120)
         self._dictionary.textChanged.connect(self._edited)
-        vocabulary = _Card()
-        vocabulary.block("Словарь", "Имена, названия и термины, которые часто слышатся неправильно. Одно слово на строку.",
+        vocabulary = Card()
+        vocabulary.block("Словарь", "Имена, названия и термины, по одному на строку. "
+                         "Частые слова про ИИ и разработку Golos уже знает.",
                          self._dictionary)
         box.addWidget(vocabulary)
 
@@ -254,25 +196,29 @@ class SettingsWindow(QWidget):
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         header.setHighlightSections(False)
         table.verticalHeader().hide()
-        table.verticalHeader().setDefaultSectionSize(34)
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         table.setEditTriggers(QAbstractItemView.EditTrigger.AllEditTriggers)
         table.setTabKeyNavigation(True)
-        table.setFixedHeight(180)
+        table.setFixedHeight(220)
+        table.setItemDelegateForColumn(1, MultilineDelegate(table))
+        table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        table.verticalHeader().setMinimumSectionSize(34)
+        table.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         table.itemChanged.connect(self._edited)
         table.itemSelectionChanged.connect(self._update_remove)
-        self._remove = _button("Удалить", self._remove_replacement)
-        self._table_error = _label("", "warn")
+        self._remove = button("Удалить", self._remove_replacement)
+        self._table_error = label("", "warn")
         self._table_error.hide()
         actions = QHBoxLayout()
         actions.setContentsMargins(0, 8, 0, 0)
         actions.setSpacing(8)
-        actions.addWidget(_button("Добавить", self._add_replacement))
+        actions.addWidget(button("Добавить", self._add_replacement))
         actions.addWidget(self._remove)
         actions.addWidget(self._table_error, 1)
         actions.addStretch()
-        swaps = _Card()
-        swaps.block("Замены", "Скажите короткую фразу, а вставится то, что нужно: адрес, ссылка, подпись.", table, actions)
+        swaps = Card()
+        swaps.block("Замены", "Скажите короткую фразу, а вставится нужный текст: адрес, подпись, готовый промпт. "
+                    "Он может занимать несколько строк.", table, actions)
         box.addWidget(swaps)
         box.addStretch(1)
         return area
@@ -280,7 +226,7 @@ class SettingsWindow(QWidget):
     def _build_history(self) -> QWidget:
         area, box = self._page("История")
         self._keep_history = self._switch()
-        card = _Card()
+        card = Card()
         card.row("Сохранять историю",
                  "Хранится только на этом компьютере. Если выключить, старые записи останутся, пока вы их не удалите.",
                  self._keep_history)
@@ -293,8 +239,8 @@ class SettingsWindow(QWidget):
         self._search_delay = QTimer(self, singleShot=True, interval=200)
         self._search_delay.timeout.connect(self._search_changed)
         self._search.textChanged.connect(lambda: self._search_delay.start())
-        self._total = _label("", "hint", wrap=False)
-        self._clear = _button("Очистить всё", self._clear_history, "danger")
+        self._total = label("", "hint", wrap=False)
+        self._clear = button("Очистить всё", self._clear_history, "danger")
         top = QHBoxLayout()
         top.setSpacing(12)
         top.addWidget(self._search, 1)
@@ -305,7 +251,7 @@ class SettingsWindow(QWidget):
         self._entries = QVBoxLayout()
         self._entries.setSpacing(8)
         box.addLayout(self._entries)
-        self._more = _button("Показать ещё", self._show_more)
+        self._more = button("Показать ещё", self._show_more)
         box.addWidget(self._more, 0, Qt.AlignmentFlag.AlignHCenter)
         box.addStretch(1)
         return area
@@ -342,6 +288,7 @@ class SettingsWindow(QWidget):
         except OSError:
             self._autostart_was = False
         self._autostart.setChecked(self._autostart_was)
+        self._polish.setChecked(cfg.polish)
         self._fillers.setChecked(cfg.remove_fillers)
         self._commands.setChecked(cfg.voice_commands)
         self._dictionary.setPlainText("\n".join(cfg.dictionary))
@@ -384,7 +331,7 @@ class SettingsWindow(QWidget):
             hotkey=self._hotkey.keys(), double_tap=self._double_tap.isChecked(),
             microphone=self._microphone.currentData(), language=self._language.currentData(),
             engine=self._engine.currentData(), sounds=self._sounds.isChecked(),
-            remove_fillers=self._fillers.isChecked(), voice_commands=self._commands.isChecked(),
+            polish=self._polish.isChecked(), remove_fillers=self._fillers.isChecked(), voice_commands=self._commands.isChecked(),
             dictionary=list(dictionary.values()), replacements=dict(self._rows()),
             keep_history=self._keep_history.isChecked(),
         )
@@ -432,7 +379,7 @@ class SettingsWindow(QWidget):
                 autostart.set_autostart(self._autostart.isChecked())
                 self._autostart_was = self._autostart.isChecked()
             except OSError:
-                note = "Сохранено, но Windows не дала изменить автозапуск"
+                note = "Сохранено, но не вышло изменить автозапуск"
                 self._autostart.setChecked(self._autostart_was)
         new = self._collect()
         if new != self._baseline:
@@ -478,7 +425,7 @@ class SettingsWindow(QWidget):
         for entry in entries[:self._shown_entries]:
             self._entries.addWidget(self._entry_card(entry))
         if not entries:
-            empty = _label("Ничего не нашлось" if query.strip() else "Здесь появится всё, что вы надиктуете", "hint")
+            empty = label("Ничего не нашлось" if query.strip() else "Здесь появится всё, что вы надиктуете", "hint")
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             empty.setContentsMargins(0, 36, 0, 36)
             self._entries.addWidget(empty)
@@ -494,11 +441,11 @@ class SettingsWindow(QWidget):
         box.setSpacing(4)
         app = entry.app.removesuffix(".exe")
         moment = when(entry.created, date.today())
-        meta = _label(f"{moment} · {app}" if app else moment, "meta", wrap=False)
+        meta = label(f"{moment} · {app}" if app else moment, "meta", wrap=False)
         meta.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        copy = _button("Копировать", lambda: self._copy_entry(entry, copy), "flat")
+        copy = button("Копировать", lambda: self._copy_entry(entry, copy), "flat")
         copy.setAccessibleName(f"Копировать: {moment}")
-        delete = _button("Удалить", lambda: self._delete_entry(entry), "flatdanger")
+        delete = button("Удалить", lambda: self._delete_entry(entry), "flatdanger")
         delete.setAccessibleName(f"Удалить: {moment}")
         top = QHBoxLayout()
         top.setSpacing(2)
@@ -507,7 +454,7 @@ class SettingsWindow(QWidget):
         top.addWidget(delete)
         box.addLayout(top)
         shown = entry.text if len(entry.text) <= _PREVIEW else entry.text[:_PREVIEW].rstrip() + "…"
-        text = _label(shown)
+        text = label(shown)
         text.setContentsMargins(0, 0, 8, 0)
         text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         box.addWidget(text)
@@ -556,6 +503,9 @@ class SettingsWindow(QWidget):
         self.colors = theme.DARK if dark else theme.LIGHT
         self.setPalette(theme.qt_palette(self.colors))
         self.setStyleSheet(theme.stylesheet(self.colors))
+
+    def present(self) -> None:
+        native.present(self)
 
     def closeEvent(self, event) -> None:
         self._hotkey.stop_capture()

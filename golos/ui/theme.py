@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPalette, QPen, QPixmap
 
+from . import native
+
 
 @dataclass(frozen=True)
 class Palette:
@@ -50,7 +52,7 @@ def qt_palette(p: Palette) -> QPalette:
 
 def stylesheet(p: Palette) -> str:
     return f"""
-* {{ font-family: "Segoe UI"; font-size: 14px; color: {p.text}; }}
+* {{ {f'font-family: "{native.FONT}";' if native.FONT else ""} font-size: 14px; color: {p.text}; }}
 QWidget#settings, QDialog, QMessageBox {{ background: {p.window}; }}
 QWidget#side {{ background: {p.side}; }}
 QWidget#footer {{ background: {p.window}; border-top: 1px solid {p.line}; }}
@@ -91,6 +93,7 @@ QTableWidget {{ gridline-color: {p.line}; }}
 QTableWidget::item {{ padding: 0 8px; }}
 QTableWidget::item:selected {{ background: {p.soft}; color: {p.text}; }}
 QTableWidget QLineEdit {{ border: 2px solid {p.accent}; border-radius: 0; padding: 0 6px; }}
+QPlainTextEdit#cell {{ border: 2px solid {p.accent}; border-radius: 0; padding: 2px 4px; }}
 QHeaderView, QHeaderView::section {{ background: {p.field}; }}
 QHeaderView::section {{ color: {p.muted}; font-size: 13px; border: none; border-bottom: 1px solid {p.line};
     padding: 6px 11px; }}
@@ -99,6 +102,12 @@ QComboBox QAbstractItemView {{ background: {p.card}; border: 1px solid {p.edge};
     selection-background-color: {p.soft}; selection-color: {p.text}; }}
 QComboBox QAbstractItemView::item {{ min-height: 30px; padding: 0 8px; }}
 QComboBox QAbstractItemView::item:selected {{ background: {p.soft}; color: {p.text}; }}
+
+QProgressBar {{ background: {p.line}; border: none; border-radius: 4px; max-height: 8px; min-height: 8px; }}
+QProgressBar::chunk {{ background: {p.accent}; border-radius: 4px; }}
+QLabel#key {{ background: {p.field}; border: 1px solid {p.edge}; border-bottom: 3px solid {p.edge}; border-radius: 7px;
+    padding: 6px 14px; font-size: 16px; font-weight: 600; }}
+QLabel#ok {{ color: {p.accent}; font-weight: 600; }}
 
 QScrollBar:vertical {{ background: transparent; width: 12px; margin: 0; }}
 QScrollBar::handle:vertical {{ background: {p.edge}; border-radius: 3px; min-height: 32px; margin: 2px 3px; }}
@@ -150,3 +159,35 @@ def icon(mode: str = "ready") -> QIcon:
     for size in (16, 20, 24, 32, 48, 64, 128):
         result.addPixmap(_draw_icon(size, mode))
     return result
+
+
+def tray_icon(mode: str) -> QIcon:
+    """On macOS a one-colour glyph the menu bar tints itself; recording stays red to stand out."""
+    if not native.MAC or mode == "recording":
+        return icon(mode)
+    result = QIcon()
+    for size in (18, 36, 54):
+        result.addPixmap(_draw_glyph(size, mode))
+    result.setIsMask(True)
+    return result
+
+
+def _draw_glyph(size: int, mode: str) -> QPixmap:
+    pix = QPixmap(size, size)
+    pix.fill(Qt.GlobalColor.transparent)
+    q = QPainter(pix)
+    q.setRenderHint(QPainter.RenderHint.Antialiasing)
+    q.scale(size / 18, size / 18)
+    q.setPen(Qt.PenStyle.NoPen)
+    q.setBrush(Qt.GlobalColor.black)
+    if mode == "paused":
+        q.drawRoundedRect(QRectF(4.5, 3, 3, 12), 1, 1)
+        q.drawRoundedRect(QRectF(10.5, 3, 3, 12), 1, 1)
+    else:
+        q.drawEllipse(QPointF(4, 9), 2.4, 2.4)
+        q.setBrush(Qt.BrushStyle.NoBrush)
+        q.setPen(QPen(Qt.GlobalColor.black, 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        for r in (5.6, 10):
+            q.drawArc(QRectF(4 - r, 9 - r, 2 * r, 2 * r), -44 * 16, 88 * 16)
+    q.end()
+    return pix

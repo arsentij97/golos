@@ -1,12 +1,16 @@
 """The @desktop tests open a small window, really press keys and use the real clipboard (putting it back).
 They only run with GOLOS_DESKTOP_TESTS=1, and never send a key unless their own window is in front."""
 import os
+import sys
 import time
 from types import SimpleNamespace
 
 import pytest
 
-from golos import inject
+if sys.platform != "win32":
+    pytest.skip("Windows only", allow_module_level=True)
+
+from golos import inject_win as inject
 
 PNG_LIKE = b"\x89PNG" + bytes(range(256))
 
@@ -184,7 +188,7 @@ def window(monkeypatch):
         return real_send(*keys, **kw) if releases_only or edit.is_front() else False
 
     monkeypatch.setattr(inject, "send_keys", guarded)
-    monkeypatch.setattr("golos.hotkey.send_keys", guarded)
+    monkeypatch.setattr("golos.hotkey_win.send_keys", guarded)
     edit.send = guarded
     yield edit
     edit.close()
@@ -263,7 +267,7 @@ class TestDesktop:
             u32.ActivateKeyboardLayout(previous, 0)
 
     def test_hotkeys(self, window):
-        from golos.hotkey import HotkeyListener
+        from golos.hotkey_win import HotkeyListener
         CTRL, WIN, ESC, F9, CAPS = 0xA2, 0x5B, 0x1B, 0x78, 0x14
         events = []
         listener = HotkeyListener(["ctrl", "win"], *(

@@ -1,6 +1,7 @@
 """Wires hotkey -> microphone -> recognizer -> text -> cursor, and owns the state machine."""
 from __future__ import annotations
 
+import getpass
 import logging
 import os
 import sys
@@ -13,7 +14,8 @@ from PySide6.QtCore import QObject, QTimer, Signal
 
 from .config import DATA_DIR, Config
 from .history import History
-from .text import process
+from .terms import PROMPT_TERMS
+from .text import Processed, process
 
 log = logging.getLogger("golos")
 
@@ -22,6 +24,8 @@ DOUBLE_TAP_SECONDS = 0.45  # max pause between the two taps
 SHORTCUT_SECONDS = 1.0  # another key this early means the user wanted e.g. Ctrl+Win+Left
 MAX_RECORDING_SECONDS = 600
 MIN_SAMPLES = 16000 * 3 // 10
+
+PASTE_KEYS = "⌘V" if sys.platform == "darwin" else "Ctrl+V"
 
 IDLE, HOLDING, LOCKED = "idle", "holding", "locked"
 
@@ -34,6 +38,9 @@ class Controller(QObject):
     status = Signal(str)
     entry_added = Signal()
     copy_requested = Signal(str)
+    download = Signal(object, object)  # bytes done and total; they do not fit a C int
+    engine_ready = Signal()
+    engine_failed = Signal(str)
 
     # Hops from other threads onto the GUI thread.
     _pressed = Signal(float)
@@ -42,15 +49,15 @@ class Controller(QObject):
     _other_key = Signal(float)
     _mic_failed = Signal(int, str)
     _captured = Signal(object, object)
-    _recognized = Signal(str)
+    _recognized = Signal(object)
     _recognize_failed = Signal(str)
     _inserted = Signal(str, str, bool)
     _engine_ready = Signal(str)
     _engine_failed = Signal(str)
 
     def __init__(self, cfg: Config, history: History, *, make_engine, make_recorder, make_listener, insert_text,
-                 foreground_app, press_enter, play_sound, audio_pool: Executor | None = None,
-                 speech_pool: Executor | None = None, insert_pool: Executor | None = None, clock=time.monotonic):
+                 foreground_app, press_enter, play_sound, make_polisher=None, audio_pool: Executor | None = None,
+                 speech_pool: Executor | None = None, insert_pool: Executor | None = None, polish_pool: Executor | None = None, clock=time.monotonic):
         super().__init__()
         self.cfg, self.history = cfg, history
         self._make_engine, self._make_recorder = make_engine, make_recorder
@@ -59,6 +66,8 @@ class Controller(QObject):
         self._audio = audio_pool or ThreadPoolExecutor(1, "audio")
         self._speech = speech_pool or ThreadPoolExecutor(1, "speech")
         self._insert = insert_pool or ThreadPoolExecutor(1, "insert")
+        # Separate, so that raw text already works while the polishing model downloads.
+        self._polish_loads = polish_pool or ThreadPoolExecutor(1, "polish")
 
         self.state = IDLE
         self._paused = False
@@ -67,7 +76,9 @@ class Controller(QObject):
         self._pressed_at = 0.0
         self._last_tap = float("-inf")
         self._pending = 0  # utterances recognized or inserted right now
+        self._make_polisher = make_polisher
         self._engine = None  # touched only on the speech thread
+        self._polisher = None
         self._recorder = make_recorder(cfg.microphone, self.level.emit)
         # Cleared while the talk keys are held: pasting then would turn into Ctrl+Win+V.
         self._keys_free = threading.Event()
@@ -99,15 +110,17 @@ class Controller(QObject):
     # ---- lifecycle -------------------------------------------------------------------------------
 
     def start(self) -> None:
-        self._load_engine()
+        self.reload_engine()
         self._listener.start()
 
     def shutdown(self) -> None:
         self.cancel()
         self._listener.stop()
         self._keys_free.set()
-        for pool in (self._audio, self._speech, self._insert):
+        for pool in (self._audio, self._speech, self._insert, self._polish_loads):
             pool.shutdown(wait=False, cancel_futures=True)
+        if self._polisher:
+            self._polisher.close()
 
     def set_paused(self, paused: bool) -> None:
         if paused == self._paused:
@@ -135,9 +148,11 @@ class Controller(QObject):
             self.cancel()
             self._recorder = self._make_recorder(cfg.microphone, self.level.emit)
         if cfg.engine != old.engine:
-            self._load_engine()
+            self.reload_engine()
+        if cfg.polish != old.polish:
+            self._polish_loads.submit(self._sync_polisher)
 
-    def _load_engine(self) -> None:
+    def reload_engine(self) -> None:
         self.status.emit("Загружаю модель…")
         if self.state == IDLE:
             self.overlay_state.emit("loading", "")
@@ -147,7 +162,7 @@ class Controller(QObject):
             try:
                 self._engine = None  # free the old model before loading the next one
                 engine = self._make_engine(engine_id)
-                engine.load()
+                engine.load(progress=self.download.emit)
                 self._engine = engine
                 self._engine_ready.emit(engine.name)
             except Exception as e:
@@ -155,15 +170,45 @@ class Controller(QObject):
                 self._engine_failed.emit(str(e) or type(e).__name__)
 
         self._speech.submit(load)
+        self._speech.submit(lambda: self._polish_loads.submit(self._sync_polisher))  # after the engine, which matters more
+
+    def _sync_polisher(self) -> None:
+        """Dictation works without the polisher, so its problems are logged and not shown as errors."""
+        if not self.cfg.polish:
+            polisher, self._polisher = self._polisher, None
+            if polisher:
+                polisher.close()
+        elif self._polisher is None and self._make_polisher:
+            try:
+                polisher = self._make_polisher()
+                polisher.load(progress=self.download.emit)
+                self._polisher = polisher
+                log.info("polisher ready")
+            except Exception:
+                log.exception("polisher load failed")
+
+    def _polish(self, text: str, terms: list[str]) -> str:
+        polisher = self._polisher
+        if not (polisher and self.cfg.polish and text.strip()):
+            return text
+        began = time.perf_counter()
+        try:
+            text = polisher.polish(text, terms)
+        except Exception:
+            log.exception("polish failed")
+        log.info("polished in %.2fs", time.perf_counter() - began)
+        return text
 
     def _on_engine_ready(self, name: str) -> None:
         log.info("engine ready: %s", name)
         self.status.emit("Пауза" if self._paused else "Готов")
         self._refresh_idle_overlay()
+        self.engine_ready.emit()
 
     def _on_engine_failed(self, message: str) -> None:
         self.status.emit("Модель не загрузилась")
         self.overlay_state.emit("error", message)
+        self.engine_failed.emit(message)
 
     # ---- hotkey ----------------------------------------------------------------------------------
 
@@ -268,7 +313,9 @@ class Controller(QObject):
         if len(pcm) < MIN_SAMPLES:
             self._done_with_nothing()
             return
-        language, hints = self.cfg.language, list(self.cfg.dictionary)
+        # The user's own words come first: they win when the recognizer has room for only some.
+        cfg = self.cfg
+        language, hints = cfg.language, list(dict.fromkeys([*cfg.dictionary, *PROMPT_TERMS]))
 
         def recognize():
             try:
@@ -278,15 +325,14 @@ class Controller(QObject):
                 text = self._engine.transcribe(pcm, language, hints)
                 # Timings only: dictated text never goes to the log.
                 log.info("recognized %.1fs of audio in %.2fs", len(pcm) / 16000, time.perf_counter() - began)
-                self._recognized.emit(text)
+                self._recognized.emit(process(text, cfg, lambda part: self._polish(part, hints)))
             except Exception as e:
                 log.exception("recognition failed")
                 self._recognize_failed.emit(str(e) or type(e).__name__)
 
         self._speech.submit(recognize)
 
-    def _on_recognized(self, raw: str) -> None:
-        result = process(raw, self.cfg)
+    def _on_recognized(self, result: Processed) -> None:
         if not result.text and not result.press_enter:
             self._done_with_nothing()
             return
@@ -318,7 +364,7 @@ class Controller(QObject):
         if not ok:
             self.copy_requested.emit(text)
             if self.state == IDLE:
-                self.overlay_state.emit("error", "Не смог вставить. Текст скопирован, нажмите Ctrl+V")
+                self.overlay_state.emit("error", f"Не смог вставить. Текст скопирован, нажмите {PASTE_KEYS}")
         elif self.state == IDLE:
             self.overlay_state.emit("processing" if self._pending else "done", "")
 
@@ -358,7 +404,7 @@ def main() -> int:
     app.setQuitOnLastWindowClosed(False)
 
     # A second launch just opens the settings of the first one.
-    address = "golos-" + os.environ.get("USERNAME", "user")
+    address = "golos-" + getpass.getuser()
     probe = QLocalSocket()
     probe.connectToServer(address)
     if probe.waitForConnected(300):
@@ -367,7 +413,9 @@ def main() -> int:
         return 0
     server = QLocalServer()
     server.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
+    QLocalServer.removeServer(address)  # macOS keeps the socket file after a crash; nobody answered on it above
     server.listen(address)
+    smoke = "--smoke-test" in sys.argv
 
     from . import sounds
     from .audio import Recorder
@@ -377,6 +425,10 @@ def main() -> int:
     from .ui.overlay import Overlay
     from .ui.settings import SettingsWindow
     from .ui.tray import Tray
+    from .ui.welcome import WelcomeWindow
+
+    from .permissions import permissions
+    from .polish import Polisher
 
     first_run = not (DATA_DIR / "config.json").exists()
     cfg, history = Config.load(), History()
@@ -385,7 +437,7 @@ def main() -> int:
         cfg.hotkey = Config().hotkey
     controller = Controller(cfg, history, make_engine=Engine, make_recorder=Recorder, make_listener=HotkeyListener,
                             insert_text=insert_text, foreground_app=foreground_app, press_enter=press_enter,
-                            play_sound=sounds.play)
+                            play_sound=sounds.play, make_polisher=Polisher)
     overlay, tray = Overlay(), Tray()
     window: SettingsWindow | None = None
 
@@ -396,9 +448,7 @@ def main() -> int:
             window.saved.connect(save)
             window.capturing_hotkey.connect(controller.set_hotkey_ignored)
             controller.entry_added.connect(window.refresh_history)
-        window.show()
-        window.raise_()
-        window.activateWindow()
+        window.present()
 
     def save(new: Config):
         new.save()
@@ -418,10 +468,22 @@ def main() -> int:
     app.aboutToQuit.connect(controller.shutdown)
 
     tray.show()
-    controller.start()
-    if first_run:
+    if smoke:  # everything is imported and built: enough to know that the package is complete
+        SettingsWindow(controller.cfg, history)
+        WelcomeWindow(cfg)
+        print("smoke test ok", flush=True)
+        os._exit(0)
+    controller.download.connect(overlay.set_progress)
+    if first_run or not all(permissions().values()):
         cfg.save()
-        open_settings()
+        welcome = WelcomeWindow(cfg)
+        controller.download.connect(welcome.set_progress)
+        controller.engine_ready.connect(welcome.set_ready)
+        controller.engine_failed.connect(welcome.set_error)
+        welcome.open_settings.connect(open_settings)
+        welcome.retry_requested.connect(controller.reload_engine)
+        welcome.present()
+    controller.start()
     code = app.exec()
     history.close()
     wait_for_restore()

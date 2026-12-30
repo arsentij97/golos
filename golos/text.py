@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 
 from .config import Config
+from .terms import KNOWN_FIXES
 
 # Only hesitation sounds. "ну", "типа" and "хм" are often meant, and "мм" is also millimetres.
 _FILLER = r"(?:э+м*|э+(?:-э+)+|м{3,}|u+h+m*|u+m+|e+rm+)"
@@ -99,12 +101,12 @@ def _apply_dictionary(text: str, dictionary: list[str]) -> str:
     return re.sub(r"[^\W\d_]+", fix, text) if exact else text
 
 
-def _apply_replacements(text: str, replacements: dict[str, str]) -> str:
+def _apply_replacements(text: str, replacements: dict[str, str], whole_phrase: bool = True) -> str:
     table = {" ".join(k.lower().split()): v for k, v in replacements.items() if k.strip()}
     if not table:
         return text
     whole = " ".join(text.lower().strip(" \t\n.,!?;:…").split())
-    if whole in table:  # the snippet is the whole phrase: do not keep the recognizer's full stop
+    if whole_phrase and whole in table:  # the snippet is the whole phrase: do not keep the recognizer's full stop
         return table[whole]
     keys = sorted(table, key=len, reverse=True)
     pattern = "|".join(r"\s+".join(map(re.escape, k.split())) for k in keys)
@@ -116,7 +118,14 @@ def _apply_replacements(text: str, replacements: dict[str, str]) -> str:
     )
 
 
-def process(raw: str, cfg: Config) -> Processed:
+def _fix_terms(text: str, cfg: Config) -> str:
+    fixes = {wrong: right for wrong, right in KNOWN_FIXES.items() if wrong.lower() not in {w.lower() for w in cfg.dictionary}}
+    text = _apply_replacements(text, fixes, whole_phrase=False)
+    return _apply_dictionary(text, cfg.dictionary)
+
+
+def process(raw: str, cfg: Config, polish: Callable[[str], str] = lambda text: text) -> Processed:
+    """polish gets plain prose only: spoken commands are taken out before it, replacements are inserted after it."""
     text = raw.strip()
     enter = False
     if cfg.remove_fillers:
@@ -126,9 +135,11 @@ def process(raw: str, cfg: Config) -> Processed:
         enter = stripped != text
         text = _PARAGRAPH.sub("\n\n", stripped)
         text = _NEWLINE.sub("\n", text)
-        if "\n" in text:
-            text = _capitalize_starts(text)
-    text = _apply_dictionary(text, cfg.dictionary)
+    text = _fix_terms(text, cfg)
+    if re.search(r"\w", text):
+        text = "".join(part if not part.strip() else polish(part) for part in re.split(r"(\n+)", text))
+    if "\n" in text:
+        text = _capitalize_starts(text)
     text = _apply_replacements(text, cfg.replacements)
     if not re.search(r"\w", text) and "\n" not in text:
         text = ""  # nothing but stray punctuation

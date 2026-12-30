@@ -1,4 +1,5 @@
 import subprocess
+import sys
 import wave
 
 import numpy as np
@@ -14,7 +15,7 @@ class FakeBackend:
     def __init__(self, error=None, offline_error=None):
         self.error, self.offline_error, self.calls = error, offline_error, []
 
-    def load(self, offline):
+    def load(self, offline, progress=None):
         failure = self.offline_error if offline else self.error
         if failure:
             raise failure
@@ -116,16 +117,32 @@ def test_load_error_is_readable(monkeypatch):
         Engine("fast").load()
 
 
+def test_download_progress_adds_up_and_never_goes_back():
+    seen = []
+    report = engine._Download(lambda done, total: seen.append((done, total)), 100)
+    for size in (40, 60):
+        bar = report.bar(size)
+        with bar(total=size) as received, bar(total=size) as written:  # the Hub counts every file twice
+            for part in (received, written):
+                part.update(size // 2)
+                part.update(size // 2)
+        report.finish(size)
+    assert seen == [(20, 100), (40, 100), (70, 100), (100, 100)]
+
+
 def speak(path, text):
-    """Russian speech from the voice built into Windows."""
-    script = (
-        "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer;"
-        "$s.SelectVoice('Microsoft Irina Desktop');"
-        "$f = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, 'Sixteen', 'Mono');"
-        f"$s.SetOutputToWaveFile('{path}', $f); $s.Speak('{text}'); $s.Dispose()"
-    )
-    if subprocess.run(["powershell", "-NoProfile", "-Command", script], capture_output=True).returncode:
-        pytest.skip("no Russian Windows voice")
+    """Russian speech from the voice built into Windows or macOS."""
+    if sys.platform == "darwin":
+        command = ["say", "-v", "Milena", "-o", str(path), "--data-format=LEI16@16000", text]
+    else:
+        command = ["powershell", "-NoProfile", "-Command", (
+            "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer;"
+            "$s.SelectVoice('Microsoft Irina Desktop');"
+            "$f = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, 'Sixteen', 'Mono');"
+            f"$s.SetOutputToWaveFile('{path}', $f); $s.Speak('{text}'); $s.Dispose()"
+        )]
+    if subprocess.run(command, capture_output=True).returncode or not path.exists():
+        pytest.skip("no Russian system voice")
     with wave.open(str(path)) as f:
         return np.frombuffer(f.readframes(f.getnframes()), np.int16).astype(np.float32) / 32768
 
@@ -141,3 +158,14 @@ def test_real_model(engine_id, tmp_path):
     assert "позвонить клиенту" in e.transcribe(pcm * 0.01).lower()  # quiet microphone
     for name, noise in noises().items():
         assert e.transcribe(noise.astype(np.float32)) == "", name
+
+
+@pytest.mark.slow
+def test_terms_reach_the_text(tmp_path):
+    pcm = speak(tmp_path / "a.wav", "Подключи страйп, обработай вебхук и сохрани платёж в постгрес.")
+    e = Engine("auto")
+    e.load()
+    text = e.transcribe(pcm, "auto", ["Stripe", "webhook", "Postgres", "MegaCook"])
+    assert all(term in text for term in ("Stripe", "webhook", "Postgres")) and "MegaCook" not in text
+    for name, noise in noises().items():
+        assert e.transcribe(noise.astype(np.float32), "auto", ["MegaCook"]) == "", name

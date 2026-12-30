@@ -54,8 +54,9 @@ class Rig:
     def __init__(self, **cfg):
         self.now, self.inserted, self.enters, self.log, self.states = 0.0, [], 0, [], []
         self.heard, self.insert_ok, self.mic_error, self.engine_error = "Привет.", True, None, None
+        self.polished, self.polish_error = "", None
         self.pcm = np.zeros(16000, np.float32)
-        self.pools = [Inline(), Inline(), Inline()]
+        self.pools = [Inline(), Inline(), Inline(), Inline()]
         rig = self
 
         class Recorder:
@@ -80,12 +81,24 @@ class Rig:
             def __init__(self, engine_id):
                 rig.log.append(("engine", engine_id))
 
-            def load(self):
+            def load(self, progress=None):
                 if rig.engine_error:
                     raise RuntimeError(rig.engine_error)
 
             def transcribe(self, pcm, language, hints):
                 return rig.heard
+
+        class Polisher:
+            def load(self, progress=None):
+                rig.log.append("polisher")
+
+            def polish(self, text, terms):
+                if rig.polish_error:
+                    raise RuntimeError(rig.polish_error)
+                return rig.polished or text
+
+            def close(self):
+                rig.log.append("polisher closed")
 
         def insert(text):
             rig.inserted.append(text)
@@ -101,8 +114,8 @@ class Rig:
         self.history = History(":memory:")
         self.c = Controller(Config(sounds=False, **cfg), self.history, make_engine=Engine, make_recorder=Recorder,
                             make_listener=make_listener, insert_text=insert, foreground_app=lambda: "app.exe",
-                            press_enter=enter, play_sound=lambda n: None, clock=lambda: self.now,
-                            audio_pool=self.pools[0], speech_pool=self.pools[1], insert_pool=self.pools[2])
+                            press_enter=enter, play_sound=lambda n: None, make_polisher=Polisher, clock=lambda: self.now,
+                            audio_pool=self.pools[0], speech_pool=self.pools[1], insert_pool=self.pools[2], polish_pool=self.pools[3])
         self.c.overlay_state.connect(lambda s, m: self.states.append((s, m)))
         self.copied = []
         self.c.copy_requested.connect(self.copied.append)
@@ -281,3 +294,33 @@ def test_hotkey_is_ignored_while_settings_capture_one(rig):
     rig.c.set_hotkey_ignored(False)
     rig.hold(2)
     assert rig.inserted == ["Привет. "]
+
+
+def test_polish_result_is_inserted_and_failure_keeps_the_words(rig):
+    rig.polished = "Причёсано."
+    rig.hold(2)
+    rig.polish_error = "сломалось"
+    rig.hold(2)
+    assert rig.inserted == ["Причёсано. ", "Привет. "]
+
+
+def test_polish_can_be_switched(rig):
+    rig.polished = "Причёсано."
+    rig.c.apply(Config(sounds=False, polish=False))
+    rig.hold(2)
+    assert rig.inserted == ["Привет. "] and "polisher closed" in rig.log
+    rig.c.apply(Config(sounds=False, polish=True))
+    rig.hold(2)
+    assert rig.inserted[-1] == "Причёсано. "
+
+
+def test_dictation_works_while_the_polisher_downloads():
+    rig = Rig()
+    rig.pools[3].hold = True
+    rig.polished = "Причёсано."
+    rig.c.start()
+    rig.hold(2)
+    assert rig.inserted == ["Привет. "]
+    rig.pools[3].run()
+    rig.hold(2)
+    assert rig.inserted[-1] == "Причёсано. "

@@ -5,3 +5,7 @@ onnxruntime==1.32.0
 PySide6_Essentials==6.12.1
 pytest==9.2.0
 sounddevice==0.5.6
+pyobjc-framework-ApplicationServices==13.1; sys_platform == "darwin"
+pyobjc-framework-AVFoundation==13.1; sys_platform == "darwin"
+pyobjc-framework-Cocoa==13.1; sys_platform == "darwin"
+pyobjc-framework-Quartz==13.1; sys_platform == "darwin"

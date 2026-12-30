@@ -1,12 +1,15 @@
 """Two short, quiet cues generated on first use."""
 from __future__ import annotations
 
+import sys
 import wave
-import winsound
 
 import numpy as np
 
 from .config import DATA_DIR
+
+if sys.platform == "win32":
+    import winsound
 
 _RATE = 44100
 _NOTES = {"start": (660, 880), "stop": (880, 590)}
@@ -27,8 +30,28 @@ def _path(name: str):
     return path
 
 
+_playing = {}  # macOS stops a sound that nobody keeps
+
+
+def _play_mac(name: str) -> None:
+    from AppKit import NSSound
+
+    sound = _playing.get(name)
+    if sound is None:
+        sound = NSSound.alloc().initWithContentsOfFile_byReference_(str(_path(name)), True)
+        if sound is None:
+            return
+        _playing[name] = sound
+    sound.stop()
+    sound.play()
+
+
 def play(name: str) -> None:
     try:
-        winsound.PlaySound(str(_path(name)), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+        if sys.platform == "darwin":
+            _play_mac(name)
+        else:
+            flags = winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT
+            winsound.PlaySound(str(_path(name)), flags)
     except (OSError, RuntimeError):
         pass  # no output device: a missing cue must not break dictation
