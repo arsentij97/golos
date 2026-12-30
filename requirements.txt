@@ -1,0 +1,7 @@
+faster-whisper==1.2.1
+numpy==2.6.0
+onnx-asr==0.13.0
+onnxruntime==1.32.0
+PySide6_Essentials==6.12.1
+pytest==9.2.0
+sounddevice==0.5.6
