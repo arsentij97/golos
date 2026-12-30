@@ -179,13 +179,13 @@ class Controller(QObject):
             if polisher:
                 polisher.close()
         elif self._polisher is None and self._make_polisher:
+            polisher = self._make_polisher()
             try:
-                polisher = self._make_polisher()
                 polisher.load(progress=self.download.emit)
-                self._polisher = polisher
                 log.info("polisher ready")
             except Exception:
                 log.exception("polisher load failed")
+            self._polisher = polisher  # even without its model it restores misheard terms
 
     def _polish(self, text: str, terms: list[str]) -> str:
         polisher = self._polisher

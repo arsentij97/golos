@@ -54,7 +54,7 @@ class Rig:
     def __init__(self, **cfg):
         self.now, self.inserted, self.enters, self.log, self.states = 0.0, [], 0, [], []
         self.heard, self.insert_ok, self.mic_error, self.engine_error = "Привет.", True, None, None
-        self.polished, self.polish_error = "", None
+        self.polished, self.polish_error, self.polisher_missing = "", None, False
         self.pcm = np.zeros(16000, np.float32)
         self.pools = [Inline(), Inline(), Inline(), Inline()]
         rig = self
@@ -91,6 +91,8 @@ class Rig:
         class Polisher:
             def load(self, progress=None):
                 rig.log.append("polisher")
+                if rig.polisher_missing:
+                    raise RuntimeError("мало памяти")
 
             def polish(self, text, terms):
                 if rig.polish_error:
@@ -324,3 +326,11 @@ def test_dictation_works_while_the_polisher_downloads():
     rig.pools[3].run()
     rig.hold(2)
     assert rig.inserted[-1] == "Причёсано. "
+
+
+def test_polisher_without_its_model_is_still_used():
+    rig = Rig()
+    rig.polisher_missing, rig.polished = True, "Термины исправлены."
+    rig.c.start()
+    rig.hold(2)
+    assert rig.inserted == ["Термины исправлены. "]
